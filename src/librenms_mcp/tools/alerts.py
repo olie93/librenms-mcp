@@ -11,6 +11,36 @@ from pydantic import Field
 from librenms_mcp.librenms_client import LibreNMSClient
 from librenms_mcp.utils import paginate_list
 
+ALERT_TEMPLATES_PATH = "alert_templates"
+
+
+def _normalize_alert_template_payload(payload: dict, *, editing: bool) -> dict:
+    """Translate legacy MCP field names to the LibreNMS API schema."""
+    normalized = dict(payload)
+
+    legacy_rules = normalized.pop("rules", None)
+    if legacy_rules is not None and "alert_rules" not in normalized:
+        normalized["alert_rules"] = legacy_rules
+
+    if editing:
+        legacy_id = normalized.pop("id", None)
+        if legacy_id is not None and "template_id" not in normalized:
+            normalized["template_id"] = legacy_id
+
+    return normalized
+
+
+async def _fetch_alert_templates(client: LibreNMSClient) -> dict:
+    return await client.get(ALERT_TEMPLATES_PATH)
+
+
+async def _fetch_alert_template(client: LibreNMSClient, template_id: int) -> dict:
+    return await client.get(f"{ALERT_TEMPLATES_PATH}/{template_id}")
+
+
+async def _save_alert_template(client: LibreNMSClient, payload: dict) -> dict:
+    return await client.post(ALERT_TEMPLATES_PATH, data=payload)
+
 
 def register_alert_tools(mcp, config):
     """Register LibreNMS alert tools with the MCP server"""
@@ -474,7 +504,7 @@ Example:
             await ctx.info("Listing all alert templates...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get("templates")
+                result = await _fetch_alert_templates(client)
             return paginate_list(result, limit, offset)
 
         except Exception as e:
@@ -506,7 +536,7 @@ Example:
             await ctx.info(f"Getting alert template {template_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"templates/{template_id}")
+                return await _fetch_alert_template(client, template_id)
 
         except Exception as e:
             await ctx.error(f"Error getting alert template {template_id}: {e!s}")
@@ -529,7 +559,7 @@ Example:
 - template (required): Template body (Laravel Blade syntax)
 - title (optional): Alert title template
 - title_rec (optional): Recovery title template
-- rules (optional): Array of alert rule IDs to associate with this template
+- alert_rules (optional): Array of alert rule IDs to associate with this template
 
 Example:
 {"name": "Custom Alert", "template": "{{ $alert->title }}\\nSeverity: {{ $alert->severity }}", "title": "Alert: {{ $alert->title }}"}"""
@@ -550,7 +580,10 @@ Example:
             await ctx.info("Creating new alert template...")
 
             async with LibreNMSClient(config) as client:
-                return await client.post("templates", data=payload)
+                return await _save_alert_template(
+                    client,
+                    _normalize_alert_template_payload(payload, editing=False),
+                )
 
         except Exception as e:
             await ctx.error(f"Error creating alert template: {e!s}")
@@ -568,13 +601,13 @@ Example:
         payload: Annotated[
             dict,
             Field(
-                description="""Alert template edit payload (must include id field):
-- id (required): Template ID to edit
+                description="""Alert template edit payload (must include template_id field):
+- template_id (required): Template ID to edit
 - name: Template name
 - template: Template body (Laravel Blade syntax)
 - title: Alert title template
 - title_rec: Recovery title template
-- rules: Array of alert rule IDs to associate with this template"""
+- alert_rules: Array of alert rule IDs to associate with this template"""
             ),
         ],
         ctx: Context,
@@ -589,44 +622,16 @@ Example:
             dict: The JSON response from the API.
         """
         try:
-            await ctx.info(f"Editing alert template {payload.get('id')}...")
+            normalized_payload = _normalize_alert_template_payload(
+                payload, editing=True
+            )
+            await ctx.info(
+                f"Editing alert template {normalized_payload.get('template_id')}..."
+            )
 
             async with LibreNMSClient(config) as client:
-                return await client.put("templates", data=payload)
+                return await _save_alert_template(client, normalized_payload)
 
         except Exception as e:
             await ctx.error(f"Error editing alert template: {e!s}")
-            return {"error": str(e)}
-
-    @mcp.tool(
-        tags={"librenms", "alert-templates"},
-        annotations={
-            "readOnlyHint": False,
-            "destructiveHint": True,
-            "idempotentHint": True,
-        },
-    )
-    async def alert_template_delete(
-        template_id: Annotated[
-            int, Field(ge=1, description="Alert template ID to delete")
-        ],
-        ctx: Context,
-    ) -> dict:
-        """
-        Delete an alert template from LibreNMS by ID.
-
-        Args:
-            template_id (int): Alert template ID to delete.
-
-        Returns:
-            dict: The JSON response from the API.
-        """
-        try:
-            await ctx.info(f"Deleting alert template {template_id}...")
-
-            async with LibreNMSClient(config) as client:
-                return await client.delete(f"templates/{template_id}")
-
-        except Exception as e:
-            await ctx.error(f"Error deleting alert template {template_id}: {e!s}")
             return {"error": str(e)}
