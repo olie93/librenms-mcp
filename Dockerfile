@@ -28,7 +28,8 @@ LABEL org.opencontainers.image.title="LibreNMS MCP Server" \
       io.modelcontextprotocol.server.name="io.github.mhajder/librenms-mcp"
 ENV PYTHONUNBUFFERED=1
 
-RUN apk add --no-cache ca-certificates \
+RUN apk upgrade --no-cache \
+    && apk add --no-cache ca-certificates \
     && addgroup -g 1000 appuser \
     && adduser -D -u 1000 -G appuser appuser
 
