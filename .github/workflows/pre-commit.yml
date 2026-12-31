@@ -32,4 +32,20 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
       - run: docker build -t librenms-mcp:test .
-      - run: docker run --rm --entrypoint python librenms-mcp:test -c 'import librenms_mcp.server, fastmcp'
+      - name: Smoke test authenticated HTTP with tool search
+        run: |
+          set -eu
+          docker run -d --name lnms-test --network none \
+            -e LIBRENMS_URL=https://librenms.invalid \
+            -e LIBRENMS_TOKEN=ci-placeholder-not-a-credential \
+            -e MCP_HTTP_BEARER_TOKEN=ci-only-00000000000000000000000000000000 \
+            -e MCP_TRANSPORT=http -e MCP_HTTP_HOST=0.0.0.0 -e MCP_HTTP_PORT=8000 \
+            -e TOOL_SEARCH_ENABLED=true -e TOOL_SEARCH_STRATEGY=bm25 \
+            librenms-mcp:test
+          trap 'docker rm -f lnms-test' EXIT
+          for i in $(seq 1 25); do
+            if docker exec lnms-test python -m librenms_mcp.healthcheck; then exit 0; fi
+            sleep 1
+          done
+          docker logs lnms-test
+          exit 1
