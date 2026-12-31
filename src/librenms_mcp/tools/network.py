@@ -2,15 +2,25 @@
 LibreNMS MCP Server Network Tools
 """
 
+import ipaddress
 from typing import Annotated
 from typing import Any
-from urllib.parse import quote
 
 from fastmcp.server.context import Context
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.device_check import device_error_if_empty
+from librenms_mcp.tools.device_check import lookup_device
+from librenms_mcp.utils import blank_to_none
+from librenms_mcp.utils import error_body
+from librenms_mcp.utils import optional_segment
 from librenms_mcp.utils import paginate_list
+
+# LibreNMS keeps ARP entries in an IPv4-only table: an IPv6 CIDR is answered
+# with "Invalid Network Address" and an IPv6 address with an empty list, which
+# reads as "no neighbours". Say so up front instead.
+IPV6_ARP_ERROR = "LibreNMS ARP lookups are IPv4-only; IPv6 queries are not supported"
 
 
 def register_network_tools(mcp, config):
@@ -31,10 +41,17 @@ def register_network_tools(mcp, config):
         query: Annotated[
             str,
             Field(
-                description='Search string for ARP entries. Supports IP address, MAC address, CIDR notation, or "all" (use with device parameter for all entries on a device)'
+                description='Search string for ARP entries. Supports an IPv4 address, MAC address, IPv4 CIDR notation (e.g. 10.0.0.0/24), or "all" (requires the device parameter; lists all entries on that device)'
             ),
         ],
         ctx: Context,
+        device: Annotated[
+            str | None,
+            Field(
+                default=None,
+                description='Device hostname or ID to list entries for. Required with query "all" and only valid with it; any other combination returns an error.',
+            ),
+        ] = None,
         limit: Annotated[
             int,
             Field(
@@ -57,6 +74,7 @@ def register_network_tools(mcp, config):
 
         Args:
             query (str): Search string - IP, MAC, CIDR notation, or "all".
+            device (str, optional): Device hostname or ID, used with query "all".
             limit (int): Maximum number of results to return.
             offset (int): Number of results to skip.
 
@@ -66,13 +84,49 @@ def register_network_tools(mcp, config):
         try:
             await ctx.info(f"Searching ARP entries with query: {query}")
 
+            query = query.strip()
+            device = blank_to_none(device)
+            is_all = query.casefold() == "all"
+            if device and not is_all:
+                # LibreNMS only filters by device for "all"; silently dropping
+                # it would pass off every device's entries as this one's.
+                return error_body(
+                    'The device parameter can only be used with query "all"'
+                )
+            if is_all and not device:
+                # LibreNMS looks up entries for device_id NULL and answers with
+                # an empty list, which would read as "no ARP entries".
+                return error_body('Query "all" requires the device parameter')
+            segments = ["resources", "ip", "arp", "all" if is_all else query]
+            # One parse covers both checks: a bare address parses as a /32 or
+            # /128 network, and MACs or "all" do not parse at all.
+            try:
+                network = ipaddress.ip_network(query, strict=False)
+            except ValueError:
+                if "/" in query:
+                    return error_body(f"Invalid CIDR notation: {query!r}")
+                network = None
+            if network is not None:
+                if network.version != 4:
+                    return error_body(IPV6_ARP_ERROR)
+                if "/" in query:
+                    # LibreNMS routes CIDR as two segments (ip/arp/{query}/{cidr}),
+                    # so the prefix length must stay a real path separator.
+                    segments[-1:] = [
+                        str(network.network_address),
+                        str(network.prefixlen),
+                    ]
+            params = {"device": device} if device else None
+
             async with LibreNMSClient(config) as client:
-                result = await client.get(f"resources/ip/arp/{quote(query, safe='')}")
+                result = await client.get(*segments, params=params)
+                if device:
+                    result = await device_error_if_empty(client, device, result, "arp")
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error ARP search {query}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # Routing (subset)
@@ -90,7 +144,10 @@ def register_network_tools(mcp, config):
         ctx: Context,
         hostname: Annotated[
             str | None,
-            Field(default=None, description="Filter by device hostname"),
+            Field(
+                default=None,
+                description="Filter by device hostname or ID. An unknown device returns an error.",
+            ),
         ] = None,
         asn: Annotated[
             int | str | None,
@@ -153,6 +210,7 @@ def register_network_tools(mcp, config):
             dict: The JSON response from the API.
         """
         params: dict[str, Any] = {}
+        hostname = blank_to_none(hostname)
         if hostname is not None:
             params["hostname"] = hostname
         if asn is not None:
@@ -176,12 +234,16 @@ def register_network_tools(mcp, config):
             await ctx.info("Listing BGP sessions...")
 
             async with LibreNMSClient(config) as client:
+                if hostname:
+                    _, error = await lookup_device(client, hostname)
+                    if error:
+                        return error
                 result = await client.get("bgp", params=params or None)
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error listing BGP sessions: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "routing", "read-only", "global-read"},
@@ -207,11 +269,11 @@ def register_network_tools(mcp, config):
             await ctx.info(f"Getting BGP session {bgp_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"bgp/{bgp_id}")
+                return await client.get("bgp", bgp_id)
 
         except Exception as e:
             await ctx.error(f"Error BGP session {bgp_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "routing", "admin"},
@@ -245,11 +307,11 @@ def register_network_tools(mcp, config):
             await ctx.info(f"Editing BGP session {bgp_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.post(f"bgp/{bgp_id}", data=payload)
+                return await client.post("bgp", bgp_id, data=payload)
 
         except Exception as e:
             await ctx.error(f"Error editing BGP {bgp_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "routing", "read-only", "global-read"},
@@ -288,12 +350,12 @@ def register_network_tools(mcp, config):
             await ctx.info("Listing IP addresses...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get("resources/ip/addresses")
+                result = await client.get("resources", "ip", "addresses")
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error listing IP addresses: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # Switching (subset)
@@ -336,12 +398,12 @@ def register_network_tools(mcp, config):
             await ctx.info("Listing VLANs...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get("resources/vlans")
+                result = await client.get("resources", "vlans")
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error listing VLANs: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "switching", "read-only"},
@@ -380,12 +442,12 @@ def register_network_tools(mcp, config):
             await ctx.info("Listing links...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get("resources/links")
+                result = await client.get("resources", "links")
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error listing links: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # FDB (Forwarding Database)
@@ -421,11 +483,11 @@ def register_network_tools(mcp, config):
             await ctx.info(f"Looking up FDB entry for MAC {mac}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"resources/fdb/{quote(mac, safe='')}")
+                return await client.get("resources", "fdb", mac)
 
         except Exception as e:
             await ctx.error(f"Error looking up FDB for {mac}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # OSPF
@@ -473,7 +535,7 @@ def register_network_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error listing OSPF: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "routing", "ospf", "read-only", "global-read"},
@@ -517,7 +579,7 @@ def register_network_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error listing OSPF ports: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # VRF
@@ -560,12 +622,12 @@ def register_network_tools(mcp, config):
             await ctx.info("Listing VRF instances...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get("routing/vrf")
+                result = await client.get("routing", "vrf")
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error listing VRF: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "network", "nac", "read-only"},
@@ -615,12 +677,9 @@ def register_network_tools(mcp, config):
             await ctx.info("Listing NAC sessions...")
 
             async with LibreNMSClient(config) as client:
-                path = (
-                    f"resources/nac/{quote(mac, safe='')}" if mac else "resources/nac"
-                )
-                result = await client.get(path)
+                result = await client.get("resources", "nac", *optional_segment(mac))
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error listing NAC sessions: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))

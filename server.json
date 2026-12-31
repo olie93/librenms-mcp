@@ -8,12 +8,12 @@
     "url": "https://github.com/mhajder/librenms-mcp",
     "source": "github"
   },
-  "version": "1.11.0",
+  "version": "1.15.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "librenms-mcp",
-      "version": "1.11.0",
+      "version": "1.15.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"
@@ -49,6 +49,13 @@
           "name": "READ_ONLY_MODE",
           "description": "Enable read-only mode to block write operations",
           "default": "false",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
+          "name": "REDACT_SNMP_CREDENTIALS",
+          "description": "Replace SNMP community and SNMPv3 credentials in API responses with <redacted>",
+          "default": "true",
           "isRequired": false,
           "isSecret": false
         },
@@ -107,13 +114,20 @@
           "default": "5",
           "isRequired": false,
           "isSecret": false
+        },
+        {
+          "name": "RESOLVE_SHORT_HOSTNAMES",
+          "description": "Resolve short device names to the stored hostname of the one matching device",
+          "default": "false",
+          "isRequired": false,
+          "isSecret": false
         }
       ]
     },
     {
       "registryType": "pypi",
       "identifier": "librenms-mcp",
-      "version": "1.11.0",
+      "version": "1.15.2",
       "runtimeHint": "uvx",
       "transport": {
         "type": "streamable-http",
@@ -154,6 +168,13 @@
           "isSecret": false
         },
         {
+          "name": "REDACT_SNMP_CREDENTIALS",
+          "description": "Replace SNMP community and SNMPv3 credentials in API responses with <redacted>",
+          "default": "true",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
           "name": "DISABLED_TAGS",
           "description": "Comma-separated tool tags to disable (e.g., alerts,bills)",
           "default": "",
@@ -210,6 +231,13 @@
           "isSecret": false
         },
         {
+          "name": "RESOLVE_SHORT_HOSTNAMES",
+          "description": "Resolve short device names to the stored hostname of the one matching device",
+          "default": "false",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
           "name": "MCP_HTTP_PORT",
           "description": "Port for HTTP server (default: 8000)",
           "default": "8000",
@@ -224,7 +252,7 @@
         },
         {
           "name": "MCP_TRANSPORT",
-          "description": "MCP transport type (http for HTTP, stdio for stdio)",
+          "description": "MCP transport type: stdio, sse, or http (alias: streamable-http). Unknown values stop the server at startup.",
           "value": "http",
           "isRequired": false,
           "isSecret": false
@@ -233,7 +261,7 @@
     },
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/mhajder/librenms-mcp:1.11.0",
+      "identifier": "ghcr.io/mhajder/librenms-mcp:1.15.2",
       "transport": {
         "type": "streamable-http",
         "url": "http://localhost:{MCP_HTTP_PORT}/mcp"
@@ -282,6 +310,13 @@
           "isSecret": false
         },
         {
+          "name": "REDACT_SNMP_CREDENTIALS",
+          "description": "Replace SNMP community and SNMPv3 credentials in API responses with <redacted>",
+          "default": "true",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
           "name": "DISABLED_TAGS",
           "description": "Comma-separated tool tags to disable (e.g., alerts,bills)",
           "default": "",
@@ -338,6 +373,13 @@
           "isSecret": false
         },
         {
+          "name": "RESOLVE_SHORT_HOSTNAMES",
+          "description": "Resolve short device names to the stored hostname of the one matching device",
+          "default": "false",
+          "isRequired": false,
+          "isSecret": false
+        },
+        {
           "name": "SENTRY_DSN",
           "description": "Sentry DSN for optional error tracking",
           "isRequired": false,
@@ -352,8 +394,8 @@
         },
         {
           "name": "SENTRY_SEND_DEFAULT_PII",
-          "description": "Allow Sentry to include default PII in events (true/false)",
-          "default": "true",
+          "description": "Send PII to Sentry: tool inputs and outputs, HTTP bodies, stack frame variables, user details, cookies and client IP headers; secret-looking names (password, token, key) stay filtered (true/false)",
+          "default": "false",
           "isRequired": false,
           "isSecret": false
         },
@@ -371,22 +413,21 @@
         },
         {
           "name": "SENTRY_PROFILE_SESSION_SAMPLE_RATE",
-          "description": "Sentry profile session sample rate (0.0-1.0)",
-          "default": "1.0",
+          "description": "Sentry profile session sample rate (0.0-1.0; 0.0 turns profiling off)",
+          "default": "0.0",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "SENTRY_PROFILE_LIFECYCLE",
-          "description": "Sentry profiling lifecycle mode",
+          "description": "Sentry profiling lifecycle mode (trace or manual)",
           "default": "trace",
           "isRequired": false,
           "isSecret": false
         },
         {
           "name": "SENTRY_ENABLE_LOGS",
-          "description": "Enable Sentry log capture integration (true/false)",
-          "default": "true",
+          "description": "Send application logs to Sentry Logs (true/false; defaults to the SENTRY_SEND_DEFAULT_PII value)",
           "isRequired": false,
           "isSecret": false
         },
@@ -405,7 +446,7 @@
         },
         {
           "name": "MCP_TRANSPORT",
-          "description": "MCP transport type (http for HTTP, stdio for stdio)",
+          "description": "MCP transport type: stdio, sse, or http (alias: streamable-http). Unknown values stop the server at startup.",
           "value": "http",
           "isRequired": false,
           "isSecret": false

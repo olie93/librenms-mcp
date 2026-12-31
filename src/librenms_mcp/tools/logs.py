@@ -9,6 +9,93 @@ from fastmcp.server.context import Context
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.device_check import lookup_device
+from librenms_mcp.utils import error_body
+from librenms_mcp.utils import optional_segment
+
+# Parameters shared by the log tools.
+HostnameField = Annotated[
+    str | None,
+    Field(
+        default=None,
+        description="Device hostname or ID. Omit for entries from all devices.",
+    ),
+]
+StartField = Annotated[
+    int,
+    Field(
+        default=0,
+        description="Number of results to skip (offset) for pagination",
+        ge=0,
+    ),
+]
+LimitField = Annotated[
+    int,
+    Field(
+        default=100,
+        description="Maximum number of results to return",
+        ge=1,
+    ),
+]
+FromField = Annotated[
+    str | None,
+    Field(
+        default=None,
+        description="Start timestamp filter (Unix timestamp or datetime string)",
+    ),
+]
+ToField = Annotated[
+    str | None,
+    Field(
+        default=None,
+        description="End timestamp filter (Unix timestamp or datetime string)",
+    ),
+]
+SortOrderField = Annotated[
+    str | None,
+    Field(default=None, description="Sort order: ASC or DESC"),
+]
+
+
+async def _list_logs(
+    config,
+    log_type: str,
+    *,
+    hostname: str | None,
+    start: int,
+    limit: int,
+    from_ts: str | None,
+    to_ts: str | None,
+    sortorder: str | None,
+) -> dict:
+    """Fetch a page from a LibreNMS log endpoint and annotate it with paging info.
+
+    The hostname segment is optional in LibreNMS; leaving it out (None or an
+    empty string) returns entries for all devices. A given hostname is looked
+    up first, because LibreNMS answers an unknown one with all devices' logs.
+    """
+    params: dict[str, Any] = {"start": start, "limit": limit}
+    if from_ts is not None:
+        params["from"] = from_ts
+    if to_ts is not None:
+        params["to"] = to_ts
+    if sortorder is not None:
+        params["sortorder"] = sortorder
+
+    host = optional_segment(hostname)
+    async with LibreNMSClient(config) as client:
+        if host:
+            _, error = await lookup_device(client, host[0])
+            if error:
+                return error
+        result = await client.get("logs", log_type, *host, params=params)
+
+    if isinstance(result, dict) and result.get("status") == "ok":
+        logs = result.get("logs")
+        result["count"] = len(logs) if isinstance(logs, list) else 0
+        result["limit"] = limit
+        result["start"] = start
+    return result
 
 
 def register_logs_tools(mcp, config):
@@ -27,47 +114,18 @@ def register_logs_tools(mcp, config):
     )
     async def logs_eventlog(
         ctx: Context,
-        hostname: Annotated[str, Field(description="Device hostname or ID")],
-        start: Annotated[
-            int,
-            Field(
-                default=0,
-                description="Number of results to skip (offset) for pagination",
-                ge=0,
-            ),
-        ] = 0,
-        limit: Annotated[
-            int,
-            Field(
-                default=100,
-                description="Maximum number of results to return",
-                ge=1,
-            ),
-        ] = 100,
-        from_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="Start timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        to_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="End timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        sortorder: Annotated[
-            str | None,
-            Field(default=None, description="Sort order: ASC or DESC"),
-        ] = None,
+        hostname: HostnameField = None,
+        start: StartField = 0,
+        limit: LimitField = 100,
+        from_ts: FromField = None,
+        to_ts: ToField = None,
+        sortorder: SortOrderField = None,
     ) -> dict:
         """
         Get event logs for a device from LibreNMS.
 
         Args:
-            hostname (str): Device hostname or ID.
+            hostname (str, optional): Device hostname or ID; omit for all devices.
             start (int): Number of results to skip.
             limit (int): Max results.
             from_ts (str, optional): Start timestamp.
@@ -77,34 +135,22 @@ def register_logs_tools(mcp, config):
         Returns:
             dict: The JSON response from the API.
         """
-        params: dict[str, Any] = {
-            "start": start,
-            "limit": limit,
-        }
-        if from_ts is not None:
-            params["from"] = from_ts
-        if to_ts is not None:
-            params["to"] = to_ts
-        if sortorder is not None:
-            params["sortorder"] = sortorder
-
         try:
-            await ctx.info(f"Getting event logs for {hostname}...")
-
-            async with LibreNMSClient(config) as client:
-                result = await client.get(f"logs/eventlog/{hostname}", params=params)
-
-            if isinstance(result, dict) and result.get("status") == "ok":
-                list_keys = [k for k, v in result.items() if isinstance(v, list)]
-                count = len(result[list_keys[0]]) if list_keys else 0
-                result["count"] = count
-                result["limit"] = limit
-                result["start"] = start
-            return result
+            await ctx.info(f"Getting event logs for {hostname or 'all devices'}...")
+            return await _list_logs(
+                config,
+                "eventlog",
+                hostname=hostname,
+                start=start,
+                limit=limit,
+                from_ts=from_ts,
+                to_ts=to_ts,
+                sortorder=sortorder,
+            )
 
         except Exception as e:
-            await ctx.error(f"Error eventlog {hostname}: {e!s}")
-            return {"error": str(e)}
+            await ctx.error(f"Error eventlog {hostname or 'all devices'}: {e!s}")
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "logs", "read-only", "global-read"},
@@ -116,47 +162,18 @@ def register_logs_tools(mcp, config):
     )
     async def logs_syslog(
         ctx: Context,
-        hostname: Annotated[str, Field(description="Device hostname or ID")],
-        start: Annotated[
-            int,
-            Field(
-                default=0,
-                description="Number of results to skip (offset) for pagination",
-                ge=0,
-            ),
-        ] = 0,
-        limit: Annotated[
-            int,
-            Field(
-                default=100,
-                description="Maximum number of results to return",
-                ge=1,
-            ),
-        ] = 100,
-        from_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="Start timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        to_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="End timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        sortorder: Annotated[
-            str | None,
-            Field(default=None, description="Sort order: ASC or DESC"),
-        ] = None,
+        hostname: HostnameField = None,
+        start: StartField = 0,
+        limit: LimitField = 100,
+        from_ts: FromField = None,
+        to_ts: ToField = None,
+        sortorder: SortOrderField = None,
     ) -> dict:
         """
         Get syslogs for a device from LibreNMS.
 
         Args:
-            hostname (str): Device hostname or ID.
+            hostname (str, optional): Device hostname or ID; omit for all devices.
             start (int): Number of results to skip.
             limit (int): Max results.
             from_ts (str, optional): Start timestamp.
@@ -166,34 +183,22 @@ def register_logs_tools(mcp, config):
         Returns:
             dict: The JSON response from the API.
         """
-        params: dict[str, Any] = {
-            "start": start,
-            "limit": limit,
-        }
-        if from_ts is not None:
-            params["from"] = from_ts
-        if to_ts is not None:
-            params["to"] = to_ts
-        if sortorder is not None:
-            params["sortorder"] = sortorder
-
         try:
-            await ctx.info(f"Getting syslogs for {hostname}...")
-
-            async with LibreNMSClient(config) as client:
-                result = await client.get(f"logs/syslog/{hostname}", params=params)
-
-            if isinstance(result, dict) and result.get("status") == "ok":
-                list_keys = [k for k, v in result.items() if isinstance(v, list)]
-                count = len(result[list_keys[0]]) if list_keys else 0
-                result["count"] = count
-                result["limit"] = limit
-                result["start"] = start
-            return result
+            await ctx.info(f"Getting syslogs for {hostname or 'all devices'}...")
+            return await _list_logs(
+                config,
+                "syslog",
+                hostname=hostname,
+                start=start,
+                limit=limit,
+                from_ts=from_ts,
+                to_ts=to_ts,
+                sortorder=sortorder,
+            )
 
         except Exception as e:
-            await ctx.error(f"Error syslog {hostname}: {e!s}")
-            return {"error": str(e)}
+            await ctx.error(f"Error syslog {hostname or 'all devices'}: {e!s}")
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "logs", "read-only", "global-read"},
@@ -205,47 +210,18 @@ def register_logs_tools(mcp, config):
     )
     async def logs_alertlog(
         ctx: Context,
-        hostname: Annotated[str, Field(description="Device hostname or ID")],
-        start: Annotated[
-            int,
-            Field(
-                default=0,
-                description="Number of results to skip (offset) for pagination",
-                ge=0,
-            ),
-        ] = 0,
-        limit: Annotated[
-            int,
-            Field(
-                default=100,
-                description="Maximum number of results to return",
-                ge=1,
-            ),
-        ] = 100,
-        from_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="Start timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        to_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="End timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        sortorder: Annotated[
-            str | None,
-            Field(default=None, description="Sort order: ASC or DESC"),
-        ] = None,
+        hostname: HostnameField = None,
+        start: StartField = 0,
+        limit: LimitField = 100,
+        from_ts: FromField = None,
+        to_ts: ToField = None,
+        sortorder: SortOrderField = None,
     ) -> dict:
         """
         Get alert logs for a device from LibreNMS.
 
         Args:
-            hostname (str): Device hostname or ID.
+            hostname (str, optional): Device hostname or ID; omit for all devices.
             start (int): Number of results to skip.
             limit (int): Max results.
             from_ts (str, optional): Start timestamp.
@@ -255,34 +231,22 @@ def register_logs_tools(mcp, config):
         Returns:
             dict: The JSON response from the API.
         """
-        params: dict[str, Any] = {
-            "start": start,
-            "limit": limit,
-        }
-        if from_ts is not None:
-            params["from"] = from_ts
-        if to_ts is not None:
-            params["to"] = to_ts
-        if sortorder is not None:
-            params["sortorder"] = sortorder
-
         try:
-            await ctx.info(f"Getting alert logs for {hostname}...")
-
-            async with LibreNMSClient(config) as client:
-                result = await client.get(f"logs/alertlog/{hostname}", params=params)
-
-            if isinstance(result, dict) and result.get("status") == "ok":
-                list_keys = [k for k, v in result.items() if isinstance(v, list)]
-                count = len(result[list_keys[0]]) if list_keys else 0
-                result["count"] = count
-                result["limit"] = limit
-                result["start"] = start
-            return result
+            await ctx.info(f"Getting alert logs for {hostname or 'all devices'}...")
+            return await _list_logs(
+                config,
+                "alertlog",
+                hostname=hostname,
+                start=start,
+                limit=limit,
+                from_ts=from_ts,
+                to_ts=to_ts,
+                sortorder=sortorder,
+            )
 
         except Exception as e:
-            await ctx.error(f"Error alertlog {hostname}: {e!s}")
-            return {"error": str(e)}
+            await ctx.error(f"Error alertlog {hostname or 'all devices'}: {e!s}")
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "logs", "read-only", "global-read"},
@@ -294,46 +258,18 @@ def register_logs_tools(mcp, config):
     )
     async def logs_authlog(
         ctx: Context,
-        start: Annotated[
-            int,
-            Field(
-                default=0,
-                description="Number of results to skip (offset) for pagination",
-                ge=0,
-            ),
-        ] = 0,
-        limit: Annotated[
-            int,
-            Field(
-                default=100,
-                description="Maximum number of results to return",
-                ge=1,
-            ),
-        ] = 100,
-        from_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="Start timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        to_ts: Annotated[
-            str | None,
-            Field(
-                default=None,
-                description="End timestamp filter (Unix timestamp or datetime string)",
-            ),
-        ] = None,
-        sortorder: Annotated[
-            str | None,
-            Field(default=None, description="Sort order: ASC or DESC"),
-        ] = None,
+        start: StartField = 0,
+        limit: LimitField = 100,
+        from_ts: FromField = None,
+        to_ts: ToField = None,
+        sortorder: SortOrderField = None,
     ) -> dict:
         """
-        Get auth logs for a device from LibreNMS.
+        Get authentication logs from LibreNMS.
+
+        Auth logs are server-wide rather than per-device, so this takes no hostname.
 
         Args:
-            hostname (str): Device hostname or ID.
             start (int): Number of results to skip.
             limit (int): Max results.
             from_ts (str, optional): Start timestamp.
@@ -343,34 +279,22 @@ def register_logs_tools(mcp, config):
         Returns:
             dict: The JSON response from the API.
         """
-        params: dict[str, Any] = {
-            "start": start,
-            "limit": limit,
-        }
-        if from_ts is not None:
-            params["from"] = from_ts
-        if to_ts is not None:
-            params["to"] = to_ts
-        if sortorder is not None:
-            params["sortorder"] = sortorder
-
         try:
             await ctx.info("Getting auth logs ...")
-
-            async with LibreNMSClient(config) as client:
-                result = await client.get("logs/authlog", params=params)
-
-            if isinstance(result, dict) and result.get("status") == "ok":
-                list_keys = [k for k, v in result.items() if isinstance(v, list)]
-                count = len(result[list_keys[0]]) if list_keys else 0
-                result["count"] = count
-                result["limit"] = limit
-                result["start"] = start
-            return result
+            return await _list_logs(
+                config,
+                "authlog",
+                hostname=None,
+                start=start,
+                limit=limit,
+                from_ts=from_ts,
+                to_ts=to_ts,
+                sortorder=sortorder,
+            )
 
         except Exception as e:
             await ctx.error(f"Error authlog: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "logs", "admin"},
@@ -406,4 +330,4 @@ def register_logs_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error syslogsink: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))

@@ -4,12 +4,36 @@ LibreNMS MCP Server Bill Tools
 
 from typing import Annotated
 from typing import Any
+from typing import Literal
 
+from fastmcp.exceptions import ToolError
 from fastmcp.server.context import Context
+from fastmcp.utilities.types import Image
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.graphs import _to_image
+from librenms_mcp.tools.graphs import image_params
+from librenms_mcp.utils import blank_to_none
+from librenms_mcp.utils import error_body
+from librenms_mcp.utils import not_found_if_empty
 from librenms_mcp.utils import paginate_list
+
+# LibreNMS supports different graph types for a bill's current period and for
+# its history; anything else is answered with a 400 or 500 ("bill_day template
+# missing"), so the allowed values are enforced in the schema.
+CurrentGraphType = Annotated[
+    Literal["bits", "monthly"],
+    Field(
+        description="Graph type for the current billing period: 'bits' (traffic) or 'monthly' (transfer per month)"
+    ),
+]
+HistoryGraphType = Annotated[
+    Literal["bits", "day", "hour"],
+    Field(
+        description="Graph type for a past billing period: 'bits' (traffic), 'day' or 'hour' (transfer per day or hour)"
+    ),
+]
 
 
 def register_bill_tools(mcp, config):
@@ -88,7 +112,7 @@ def register_bill_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error listing bills: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "bills", "read-only"},
@@ -121,12 +145,29 @@ def register_bill_tools(mcp, config):
 
         try:
             await ctx.info(f"Getting bill {bill_id}...")
+            missing = f"Bill {bill_id} does not exist"
             async with LibreNMSClient(config) as client:
-                return await client.get(f"bills/{bill_id}", params=params)
+                result = await client.get("bills", bill_id, params=params)
+                checked = not_found_if_empty(result, "bills", missing)
+                if checked is not result and blank_to_none(period) == "previous":
+                    # With period=previous (the only value LibreNMS acts on; it
+                    # trims query input), LibreNMS joins the bill's history, so
+                    # an existing bill without data for that period comes back
+                    # empty too; only the plain lookup tells "no such bill" apart.
+                    plain = await client.get("bills", bill_id)
+                    checked = not_found_if_empty(plain, "bills", missing)
+                    if (
+                        isinstance(plain, dict)
+                        and plain.get("status") == "ok"
+                        and checked is plain
+                    ):
+                        # The bill exists; it has no data for that period.
+                        return result
+            return checked
 
         except Exception as e:
             await ctx.error(f"Error getting bill {bill_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "bills", "read-only"},
@@ -138,31 +179,41 @@ def register_bill_tools(mcp, config):
     )
     async def bill_graph(
         bill_id: Annotated[int, Field(ge=1, description="Bill ID")],
-        graph_type: Annotated[
-            str,
-            Field(description="Graph type: bits, monthly, hour, or day"),
-        ],
+        graph_type: CurrentGraphType,
         ctx: Context,
-    ) -> dict:
+    ) -> Image:
         """
-        Get bill graph image from LibreNMS.
+        Render a bill graph as an image.
+
+        For the underlying numbers rather than a picture, use bill_graph_data.
 
         Args:
             bill_id (int): Bill ID.
-            graph_type (str): Type of graph (bits, monthly, hour, day).
+            graph_type (str): bits or monthly.
 
         Returns:
-            dict: The JSON response from the API.
+            Image: The rendered graph.
         """
         try:
             await ctx.info(f"Getting bill graph {bill_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"bills/{bill_id}/graphs/{graph_type}")
+                data, content_type = await client.get_raw(
+                    "bills",
+                    bill_id,
+                    "graphs",
+                    graph_type,
+                    params=image_params(),
+                )
+                return _to_image(data, content_type)
 
+        except ToolError:
+            raise
         except Exception as e:
             await ctx.error(f"Error bill graph {bill_id}: {e!s}")
-            return {"error": str(e)}
+            raise ToolError(
+                f"Could not render the {graph_type} graph for bill {bill_id}: {e!s}"
+            ) from e
 
     @mcp.tool(
         tags={"librenms", "bills", "read-only"},
@@ -174,10 +225,7 @@ def register_bill_tools(mcp, config):
     )
     async def bill_graph_data(
         bill_id: Annotated[int, Field(ge=1, description="Bill ID")],
-        graph_type: Annotated[
-            str,
-            Field(description="Graph type: bits, monthly, hour, or day"),
-        ],
+        graph_type: CurrentGraphType,
         ctx: Context,
     ) -> dict:
         """
@@ -185,7 +233,7 @@ def register_bill_tools(mcp, config):
 
         Args:
             bill_id (int): Bill ID.
-            graph_type (str): Type of graph (bits, monthly, hour, day).
+            graph_type (str): bits or monthly.
 
         Returns:
             dict: The JSON response from the API.
@@ -194,11 +242,11 @@ def register_bill_tools(mcp, config):
             await ctx.info(f"Getting bill graph data {bill_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"bills/{bill_id}/graphdata/{graph_type}")
+                return await client.get("bills", bill_id, "graphdata", graph_type)
 
         except Exception as e:
             await ctx.error(f"Error bill graph data {bill_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "bills", "read-only"},
@@ -243,12 +291,12 @@ def register_bill_tools(mcp, config):
             await ctx.info(f"Getting bill history {bill_id}...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get(f"bills/{bill_id}/history")
+                result = await client.get("bills", bill_id, "history")
             return paginate_list(result, limit, offset)
 
         except Exception as e:
             await ctx.error(f"Error bill history {bill_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "bills", "read-only"},
@@ -261,34 +309,46 @@ def register_bill_tools(mcp, config):
     async def bill_history_graph(
         bill_id: Annotated[int, Field(ge=1, description="Bill ID")],
         history_id: Annotated[int, Field(ge=1, description="Bill history ID")],
-        graph_type: Annotated[
-            str,
-            Field(description="Graph type: bits, monthly, hour, or day"),
-        ],
+        graph_type: HistoryGraphType,
         ctx: Context,
-    ) -> dict:
+    ) -> Image:
         """
-        Get bill history graph from LibreNMS.
+        Render a graph for a past billing period as an image.
+
+        For the underlying numbers rather than a picture, use
+        bill_history_graph_data.
 
         Args:
             bill_id (int): Bill ID.
             history_id (int): Bill history ID.
-            graph_type (str): Type of graph (bits, monthly, hour, day).
+            graph_type (str): bits, day or hour.
 
         Returns:
-            dict: The JSON response from the API.
+            Image: The rendered graph.
         """
         try:
             await ctx.info(f"Getting bill history graph {bill_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(
-                    f"bills/{bill_id}/history/{history_id}/graphs/{graph_type}"
+                data, content_type = await client.get_raw(
+                    "bills",
+                    bill_id,
+                    "history",
+                    history_id,
+                    "graphs",
+                    graph_type,
+                    params=image_params(),
                 )
+                return _to_image(data, content_type)
 
+        except ToolError:
+            raise
         except Exception as e:
             await ctx.error(f"Error bill history graph {bill_id}: {e!s}")
-            return {"error": str(e)}
+            raise ToolError(
+                f"Could not render the {graph_type} graph for bill {bill_id} "
+                f"history {history_id}: {e!s}"
+            ) from e
 
     @mcp.tool(
         tags={"librenms", "bills", "read-only"},
@@ -301,10 +361,7 @@ def register_bill_tools(mcp, config):
     async def bill_history_graph_data(
         bill_id: Annotated[int, Field(ge=1, description="Bill ID")],
         history_id: Annotated[int, Field(ge=1, description="Bill history ID")],
-        graph_type: Annotated[
-            str,
-            Field(description="Graph type: bits, monthly, hour, or day"),
-        ],
+        graph_type: HistoryGraphType,
         ctx: Context,
     ) -> dict:
         """
@@ -313,7 +370,7 @@ def register_bill_tools(mcp, config):
         Args:
             bill_id (int): Bill ID.
             history_id (int): Bill history ID.
-            graph_type (str): Type of graph (bits, monthly, hour, day).
+            graph_type (str): bits, day or hour.
 
         Returns:
             dict: The JSON response from the API.
@@ -323,12 +380,12 @@ def register_bill_tools(mcp, config):
 
             async with LibreNMSClient(config) as client:
                 return await client.get(
-                    f"bills/{bill_id}/history/{history_id}/graphdata/{graph_type}"
+                    "bills", bill_id, "history", history_id, "graphdata", graph_type
                 )
 
         except Exception as e:
             await ctx.error(f"Error bill history graph data {bill_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "bills", "admin"},
@@ -374,7 +431,7 @@ def register_bill_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error creating/updating bill: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "bills", "admin"},
@@ -401,8 +458,8 @@ def register_bill_tools(mcp, config):
             await ctx.info(f"Deleting bill {bill_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.delete(f"bills/{bill_id}")
+                return await client.delete("bills", bill_id)
 
         except Exception as e:
             await ctx.error(f"Error deleting bill {bill_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))

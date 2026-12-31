@@ -4,7 +4,6 @@ LibreNMS MCP Server Graph Tools
 
 from typing import Annotated
 from typing import Any
-from urllib.parse import quote
 
 from fastmcp.exceptions import ToolError
 from fastmcp.server.context import Context
@@ -12,6 +11,25 @@ from fastmcp.utilities.types import Image
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.device_check import device_error_if_empty
+from librenms_mcp.tools.port_lookup import with_port_id_fallback
+from librenms_mcp.utils import error_body
+
+# devices/{hostname}/graphs lists these two for every device ID, even one that
+# does not exist, so a list holding nothing else proves nothing. Releases
+# before 25.1 name the ping graph device_ping_perf instead of device_icmp_perf.
+ALWAYS_LISTED_GRAPHS = frozenset(
+    {"device_poller_perf", "device_icmp_perf", "device_ping_perf"}
+)
+
+
+def _has_device_specific_graph(graphs: Any) -> bool:
+    """Whether a graph list names a graph only an existing device has."""
+    return isinstance(graphs, list) and any(
+        not isinstance(graph, dict) or graph.get("name") not in ALWAYS_LISTED_GRAPHS
+        for graph in graphs
+    )
+
 
 # Graph endpoints return an image, so a failure cannot be reported as a dict the
 # way the JSON tools do. They raise ToolError instead.
@@ -44,6 +62,20 @@ LegendField = Annotated[
 ]
 
 
+# Image format requested from LibreNMS graph endpoints (see image_params).
+GRAPH_IMAGE_FORMAT = "png"
+
+
+def image_params() -> dict[str, Any]:
+    """Query parameters every graph request carries: ask for PNG.
+
+    LibreNMS otherwise renders in its webui.graph_type format (SVG by
+    default), which many MCP clients, Claude included, cannot display.
+    Releases that ignore the parameter fall back to that setting.
+    """
+    return {"graph_type": GRAPH_IMAGE_FORMAT}
+
+
 def _graph_params(
     from_: str | None,
     to: str | None,
@@ -51,8 +83,8 @@ def _graph_params(
     height: int | None,
     legend: bool | None,
 ) -> dict[str, Any]:
-    """Build the query parameters shared by every graph endpoint."""
-    params: dict[str, Any] = {}
+    """Build the query parameters shared by every graph endpoint (see image_params)."""
+    params: dict[str, Any] = image_params()
     if from_ is not None:
         params["from"] = from_
     if to is not None:
@@ -66,28 +98,35 @@ def _graph_params(
     return params
 
 
-async def _resolve_port_id(client: LibreNMSClient, hostname: str, ifname: str) -> int:
-    """Look up the numeric port ID behind a device hostname and interface name."""
-    result = await client.get(
-        f"devices/{quote(hostname, safe='')}/ports",
-        params={"columns": "port_id,ifName"},
-    )
-    for port in result.get("ports") or []:
-        if str(port.get("ifName", "")).casefold() == ifname.casefold():
-            return int(port["port_id"])
-    raise ToolError(f"No interface named '{ifname}' found on {hostname}.")
+def _port_graph_type(graph_type: str) -> str:
+    """Map a port graph type to the name LibreNMS expects.
+
+    LibreNMS names port graphs 'port_bits', 'port_errors' and so on, and answers
+    a bare 'bits' with a 500. Models naturally use the short names, so both
+    spellings are accepted.
+    """
+    name = graph_type.strip().lower()
+    if name in ("", "port_"):
+        raise ToolError("graph_type is required, e.g. 'bits' or 'errors'.")
+    return name if name.startswith("port_") else f"port_{name}"
 
 
 def _to_image(data: bytes, content_type: str) -> Image:
     """Wrap a graph response body in an MCP image.
 
-    LibreNMS serves graphs as SVG on current releases and as PNG on older ones,
-    so the MIME type is taken from the response rather than assumed.
+    PNG is requested, but a LibreNMS that ignores the request renders in its
+    webui.graph_type format, so the MIME type is taken from the response
+    rather than assumed.
     """
     if not content_type.startswith("image/"):
         raise ToolError(
             f"Expected an image from the LibreNMS graph endpoint, got '{content_type}'. "
             "This usually means LibreNMS returned a JSON error instead of rendering the graph."
+        )
+    if not data:
+        raise ToolError(
+            "LibreNMS returned an empty (0-byte) image for this graph. "
+            "The underlying RRD data may not exist for this port or metric."
         )
     return Image(data=data, format=content_type.removeprefix("image/"))
 
@@ -126,11 +165,17 @@ def register_graph_tools(mcp, config):
             await ctx.info(f"Listing available graphs for {hostname}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"devices/{quote(hostname, safe='')}/graphs")
+                return await device_error_if_empty(
+                    client,
+                    hostname,
+                    await client.get("devices", hostname, "graphs"),
+                    "graphs",
+                    _has_device_specific_graph,
+                )
 
         except Exception as e:
             await ctx.error(f"Error listing graphs for {hostname}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "graphs", "read-only"},
@@ -175,7 +220,9 @@ def register_graph_tools(mcp, config):
 
             async with LibreNMSClient(config) as client:
                 data, content_type = await client.get_raw(
-                    f"devices/{quote(hostname, safe='')}/{quote(graph_type, safe='')}",
+                    "devices",
+                    hostname,
+                    graph_type,
                     params=_graph_params(from_time, to_time, width, height, legend),
                 )
                 return _to_image(data, content_type)
@@ -209,7 +256,7 @@ def register_graph_tools(mcp, config):
             str,
             Field(
                 default="bits",
-                description="Graph type: 'bits' (traffic), 'upkts' (unicast packets), 'errors', or 'etherlike'",
+                description="Graph type: 'bits' (traffic), 'upkts' (unicast packets), 'nupkts' (non-unicast packets), 'errors' (errors and discards), or 'etherlike'. The LibreNMS names ('port_bits', ...) are accepted too.",
             ),
         ] = "bits",
         from_time: FromField = None,
@@ -221,15 +268,15 @@ def register_graph_tools(mcp, config):
         """
         Render a per-port graph as an image, for example interface traffic.
 
-        Some LibreNMS releases fail to render through the per-port endpoint and
-        answer 500 with an empty graph type in the message. For 'bits' this tool
-        then falls back to the port-group endpoint, which renders the same
-        traffic data, so callers still get a graph without needing a port ID.
+        Names like 'Te2/7' can fail by name behind proxies that reject or decode
+        the encoded slash. For 'bits' this tool then falls back to the port-group
+        endpoint, which renders the same traffic data by port ID, so callers
+        still get a graph.
 
         Args:
             hostname (str): Device hostname or device ID.
             ifname (str): Interface name, e.g. 'Po1' or 'Te2/7'.
-            graph_type (str): bits, upkts, errors or etherlike.
+            graph_type (str): bits, upkts, nupkts, errors or etherlike.
             from_time (str, optional): Start of the time range, e.g. '-1d'.
             to_time (str, optional): End of the time range.
             width (int, optional): Graph width in pixels.
@@ -240,26 +287,34 @@ def register_graph_tools(mcp, config):
             Image: The rendered graph.
         """
         params = _graph_params(from_time, to_time, width, height, legend)
+        librenms_type = _port_graph_type(graph_type)
         try:
             await ctx.info(f"Rendering {graph_type} graph for {hostname} {ifname}...")
 
             async with LibreNMSClient(config) as client:
-                try:
-                    data, content_type = await client.get_raw(
-                        f"devices/{quote(hostname, safe='')}/ports/{quote(ifname, safe='')}/{quote(graph_type, safe='')}",
+
+                async def by_name() -> tuple[bytes, str]:
+                    return await client.get_raw(
+                        "devices",
+                        hostname,
+                        "ports",
+                        ifname,
+                        librenms_type,
                         params=params,
                     )
-                except Exception as e:
-                    # Only 'bits' has a port-group equivalent to fall back to.
-                    if graph_type != "bits":
-                        raise
-                    await ctx.info(
-                        f"Per-port graph endpoint failed ({e!s}); retrying via the port-group endpoint..."
+
+                async def by_id(port_id: int) -> tuple[bytes, str]:
+                    return await client.get_raw(
+                        "portgroups", "multiport", "bits", port_id, params=params
                     )
-                    port_id = await _resolve_port_id(client, hostname, ifname)
-                    data, content_type = await client.get_raw(
-                        f"portgroups/multiport/bits/{port_id}", params=params
+
+                # Only 'bits' has a port-ID equivalent.
+                if librenms_type == "port_bits":
+                    data, content_type = await with_port_id_fallback(
+                        client, hostname, ifname, by_name, by_id, ctx.info
                     )
+                else:
+                    data, content_type = await by_name()
                 return _to_image(data, content_type)
 
         except ToolError:
@@ -319,7 +374,10 @@ def register_graph_tools(mcp, config):
 
             async with LibreNMSClient(config) as client:
                 data, content_type = await client.get_raw(
-                    f"portgroups/multiport/bits/{quote(ids, safe='')}",
+                    "portgroups",
+                    "multiport",
+                    "bits",
+                    ids,
                     params=_graph_params(from_time, to_time, width, height, legend),
                 )
                 return _to_image(data, content_type)
