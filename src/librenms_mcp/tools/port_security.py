@@ -3,12 +3,13 @@ LibreNMS MCP Server Port Security Tools
 """
 
 from typing import Annotated
-from urllib.parse import quote
 
 from fastmcp.server.context import Context
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.device_check import device_error_if_empty
+from librenms_mcp.utils import error_body
 from librenms_mcp.utils import paginate_list
 
 
@@ -63,7 +64,7 @@ def register_port_security_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error listing port security configuration: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "ports", "port-security", "read-only"},
@@ -104,14 +105,17 @@ def register_port_security_tools(mcp, config):
             await ctx.info(f"Getting port security for {hostname}...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get(
-                    f"port_security/device/{quote(hostname, safe='')}"
+                result = await device_error_if_empty(
+                    client,
+                    hostname,
+                    await client.get("port_security", "device", hostname),
+                    "port",
                 )
                 return paginate_list(result, limit, offset, key="port")
 
         except Exception as e:
             await ctx.error(f"Error getting port security for {hostname}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "ports", "port-security", "read-only"},
@@ -138,8 +142,8 @@ def register_port_security_tools(mcp, config):
             await ctx.info(f"Getting port security for port {port_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"port_security/port/{port_id}")
+                return await client.get("port_security", "port", port_id)
 
         except Exception as e:
             await ctx.error(f"Error getting port security for port {port_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))

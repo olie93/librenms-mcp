@@ -7,16 +7,18 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: write
   contents: write
   issues: write
   pull-requests: write
 
 concurrency:
   group: release
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   release-please:
+    if: github.repository == 'mhajder/librenms-mcp'
     runs-on: ubuntu-latest
     environment: release
     outputs:
@@ -24,12 +26,11 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - name: Checkout code
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: googleapis/release-please-action@v5
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:
-          token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           config-file: release-please-config.json
           manifest-file: .release-please-manifest.json
           target-branch: main
@@ -37,7 +38,7 @@ jobs:
       - name: Update OCI identifier in PR
         if: steps.release.outputs.pr != null
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_PLEASE_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           PR_JSON: ${{ steps.release.outputs.pr }}
         run: |
           # Get PR info from environment variable
@@ -68,12 +69,24 @@ jobs:
 
       - name: Update Release with Docker Images
         if: steps.release.outputs.release_created == 'true'
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ steps.release.outputs.tag_name }}
-          name: ${{ steps.release.outputs.tag_name }}
-          append_body: true
-          body: |
-            ## Docker Images
-            - `ghcr.io/${{ github.repository }}:${{ steps.release.outputs.tag_name }}`
-            - `ghcr.io/${{ github.repository }}o:${{ steps.release.outputs.tag_name }}`
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          # shellcheck disable=SC2016 # backticks are Markdown, not command substitution
+          {
+            gh release view "$TAG" --json body --jq .body
+            printf '\n## Docker Image\n- `ghcr.io/%s:%s`\n' "$GITHUB_REPOSITORY" "$VERSION"
+          } > release_notes.md
+          gh release edit "$TAG" --title "$TAG" --notes-file release_notes.md
+
+      - name: Trigger publish workflows
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ steps.release.outputs.tag_name }}
+        run: |
+          gh workflow run publish.yml --repo ${{ github.repository }} --ref "$TAG_NAME"
+          gh workflow run docker-publish.yml --repo ${{ github.repository }} --ref "$TAG_NAME"

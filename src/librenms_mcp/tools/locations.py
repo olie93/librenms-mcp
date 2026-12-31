@@ -3,12 +3,14 @@ LibreNMS MCP Server Location Tools
 """
 
 from typing import Annotated
-from urllib.parse import quote
 
 from fastmcp.server.context import Context
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.name_refs import LOCATION
+from librenms_mcp.tools.name_refs import route_ref
+from librenms_mcp.utils import error_body
 from librenms_mcp.utils import paginate_list
 
 
@@ -59,12 +61,12 @@ def register_location_tools(mcp, config):
             await ctx.info("Listing locations...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get("resources/locations")
+                result = await client.get("resources", "locations")
             return paginate_list(result, limit, offset, key="locations")
 
         except Exception as e:
             await ctx.error(f"Error listing locations: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "locations", "admin"},
@@ -104,7 +106,7 @@ def register_location_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error adding location: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "locations", "admin"},
@@ -115,14 +117,14 @@ def register_location_tools(mcp, config):
         },
     )
     async def location_delete(
-        location: Annotated[str, Field(description="Location identifier")],
+        location: Annotated[str, Field(description="Location ID or name")],
         ctx: Context,
     ) -> dict:
         """
-        Delete a location from LibreNMS by identifier.
+        Delete a location from LibreNMS by ID or name.
 
         Args:
-            location (str): Location identifier.
+            location (str): Location ID or name.
 
         Returns:
             dict: The JSON response from the API.
@@ -131,11 +133,14 @@ def register_location_tools(mcp, config):
             await ctx.info(f"Deleting location {location}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.delete(f"locations/{quote(location, safe='')}")
+                # del_location accepts an ID too (ctype_digit -> where id), so a
+                # name with '/' is translated like on the other location routes.
+                ref = await route_ref(client, LOCATION, location)
+                return await client.delete("locations", ref)
 
         except Exception as e:
             await ctx.error(f"Error deleting location {location}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "locations", "admin"},
@@ -146,7 +151,7 @@ def register_location_tools(mcp, config):
         },
     )
     async def location_edit(
-        location: Annotated[str, Field(description="Location identifier or name")],
+        location: Annotated[str, Field(description="Location ID or name")],
         payload: Annotated[
             dict,
             Field(
@@ -171,23 +176,29 @@ def register_location_tools(mcp, config):
             await ctx.info(f"Editing location {location}...")
 
             async with LibreNMSClient(config) as client:
+                ref = await route_ref(client, LOCATION, location)
                 return await client.patch(
-                    f"locations/{quote(location, safe='')}", data=payload
+                    "locations",
+                    ref,
+                    data=payload,
                 )
 
         except Exception as e:
             await ctx.error(f"Error editing location {location}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
-        tags={"librenms", "locations", "read-only", "admin"},
+        tags={"librenms", "locations", "read-only", "global-read"},
         annotations={
             "readOnlyHint": True,
             "destructiveHint": False,
             "idempotentHint": True,
         },
     )
-    async def location_get(location: Annotated[str, Field()], ctx: Context) -> dict:
+    async def location_get(
+        location: Annotated[str, Field(description="Location ID or name")],
+        ctx: Context,
+    ) -> dict:
         """
         Get a specific location from LibreNMS by identifier.
 
@@ -201,11 +212,12 @@ def register_location_tools(mcp, config):
             await ctx.info(f"Getting location {location}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"location/{quote(location, safe='')}")
+                ref = await route_ref(client, LOCATION, location)
+                return await client.get("location", ref)
 
         except Exception as e:
             await ctx.error(f"Error getting location {location}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # Location Maintenance
@@ -220,7 +232,7 @@ def register_location_tools(mcp, config):
         },
     )
     async def location_set_maintenance(
-        location: Annotated[str, Field(description="Location identifier or name")],
+        location: Annotated[str, Field(description="Location ID or name")],
         payload: Annotated[
             dict,
             Field(
@@ -247,10 +259,14 @@ def register_location_tools(mcp, config):
             await ctx.info(f"Setting maintenance for location {location}...")
 
             async with LibreNMSClient(config) as client:
+                ref = await route_ref(client, LOCATION, location)
                 return await client.post(
-                    f"locations/{quote(location, safe='')}/maintenance", data=payload
+                    "locations",
+                    ref,
+                    "maintenance",
+                    data=payload,
                 )
 
         except Exception as e:
             await ctx.error(f"Error setting maintenance for location {location}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))

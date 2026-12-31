@@ -9,9 +9,59 @@ from fastmcp.server.context import Context
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.name_refs import is_librenms_id
+from librenms_mcp.utils import error_body
+from librenms_mcp.utils import error_if_no_alert
+from librenms_mcp.utils import not_found_if_empty
 from librenms_mcp.utils import paginate_list
 
-ALERT_TEMPLATES_PATH = "alert_templates"
+# Alert states to search when looking an alert up by ID. LibreNMS has no "any
+# state" value, and LibreNMS\Enum\AlertState defines 0-5 (0 = recovered,
+# 1 = active, 2 = acknowledged, 3 = worse, 4 = better, 5 = changed). 6-15 are
+# asked for too, so an alert in a state LibreNMS adds later is not reported as
+# missing; a state no alert has matches nothing.
+ALL_ALERT_STATES = ",".join(str(state) for state in range(16))
+
+
+def _edit_id_error(payload: dict[str, Any], key: str, kind: str) -> dict | None:
+    """
+    Return an error unless payload[key] is a positive integer ID.
+
+    LibreNMS's alert rule and template endpoints share one handler for add
+    and edit, which edits when the body's ID is numeric and creates otherwise:
+    without an ID, a PUT creates a new object, so a forgotten ID would add a
+    duplicate on every retry while reporting success.
+    """
+    value = payload.get(key)
+    # Not stripped: str.strip() also drops Unicode spaces, which PHP's
+    # is_numeric() does not accept, so ' 5' with a no-break space would
+    # still create an object.
+    if isinstance(value, str) and is_librenms_id(value):
+        value = int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+        return None
+    return error_body(
+        f"payload must include {key}, the ID of the {kind} to edit, "
+        f"got {payload.get(key)!r}"
+    )
+
+
+def _add_id_error(
+    payload: dict[str, Any], key: str, kind: str, edit_tool: str
+) -> dict | None:
+    """
+    Return an error if payload carries an ID (payload[key]).
+
+    The shared add/edit handler (see _edit_id_error) edits the object with a
+    numeric ID, so a payload reused from a get call would overwrite an
+    existing object instead of adding one.
+    """
+    if payload.get(key) is None:
+        return None
+    return error_body(
+        f"payload must not include {key} when adding an {kind}; "
+        f"use {edit_tool} to change an existing one"
+    )
 
 
 def _normalize_alert_template_payload(payload: dict, *, editing: bool) -> dict:
@@ -28,18 +78,6 @@ def _normalize_alert_template_payload(payload: dict, *, editing: bool) -> dict:
             normalized["template_id"] = legacy_id
 
     return normalized
-
-
-async def _fetch_alert_templates(client: LibreNMSClient) -> dict:
-    return await client.get(ALERT_TEMPLATES_PATH)
-
-
-async def _fetch_alert_template(client: LibreNMSClient, template_id: int) -> dict:
-    return await client.get(f"{ALERT_TEMPLATES_PATH}/{template_id}")
-
-
-async def _save_alert_template(client: LibreNMSClient, payload: dict) -> dict:
-    return await client.post(ALERT_TEMPLATES_PATH, data=payload)
 
 
 def register_alert_tools(mcp, config):
@@ -135,7 +173,7 @@ def register_alert_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error retrieving alerts: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert", "read-only", "global-read"},
@@ -165,11 +203,21 @@ def register_alert_tools(mcp, config):
             await ctx.info(f"Retrieving alert {alert_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"alerts/{alert_id}")
+                # alerts/{id} only searches active alerts (state 1) unless told
+                # otherwise; ask for every state, or an alert in any other
+                # state would come back empty, i.e. "does not exist". LibreNMS
+                # splits state on commas (since at least 21.1).
+                return not_found_if_empty(
+                    await client.get(
+                        "alerts", alert_id, params={"state": ALL_ALERT_STATES}
+                    ),
+                    "alerts",
+                    f"Alert {alert_id} does not exist",
+                )
 
         except Exception as e:
             await ctx.error(f"Error retrieving alert {alert_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert", "admin"},
@@ -218,11 +266,13 @@ def register_alert_tools(mcp, config):
             await ctx.info(f"Acknowledging alert {alert_id}")
 
             async with LibreNMSClient(config) as client:
-                return await client.put(f"alerts/{alert_id}", data=data or None)
+                return error_if_no_alert(
+                    await client.put("alerts", alert_id, data=data or None)
+                )
 
         except Exception as e:
             await ctx.error(f"Error acknowledging alert {alert_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert", "admin"},
@@ -249,11 +299,14 @@ def register_alert_tools(mcp, config):
             await ctx.info(f"Unmuting alert {alert_id}")
 
             async with LibreNMSClient(config) as client:
-                return await client.put(f"alerts/unmute/{alert_id}")
+                # unmute_alert appends a timestamped note on every call, so an
+                # existing alert always changes a row; "No alert by that ID"
+                # means the alert really does not exist.
+                return error_if_no_alert(await client.put("alerts", "unmute", alert_id))
 
         except Exception as e:
             await ctx.error(f"Error unmuting alert {alert_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # Alert Rules
@@ -301,7 +354,7 @@ def register_alert_tools(mcp, config):
 
         except Exception as e:
             await ctx.error(f"Error listing rules: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert-rules", "read-only", "global-read"},
@@ -328,11 +381,15 @@ def register_alert_tools(mcp, config):
             await ctx.info(f"Getting details for rule {rule_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.get(f"rules/{rule_id}")
+                return not_found_if_empty(
+                    await client.get("rules", rule_id),
+                    "rules",
+                    f"Alert rule {rule_id} does not exist",
+                )
 
         except Exception as e:
             await ctx.error(f"Error getting rule {rule_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert-rules", "admin"},
@@ -359,6 +416,8 @@ def register_alert_tools(mcp, config):
 - notes (optional): Rule notes
 - disabled (optional): Disable rule (0/1)
 
+Do not include rule_id: LibreNMS would edit that rule instead of adding one.
+
 Example:
 {"name": "Device Down", "severity": "critical", "devices": [-1], "builder": {"condition": "AND", "rules": [...]}}"""
             ),
@@ -375,6 +434,9 @@ Example:
             dict: The JSON response from the API.
         """
         try:
+            error = _add_id_error(payload, "rule_id", "alert rule", "alert_rule_edit")
+            if error:
+                return error
             await ctx.info("Adding new alert rule...")
 
             async with LibreNMSClient(config) as client:
@@ -382,7 +444,7 @@ Example:
 
         except Exception as e:
             await ctx.error(f"Error adding rule: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert-rules", "admin"},
@@ -397,7 +459,8 @@ Example:
             dict,
             Field(
                 description="""Alert rule edit payload (must include rule_id field):
-- rule_id (required): Rule ID to edit
+- rule_id (required): Integer rule ID to edit. Without it LibreNMS would create a new
+  rule, so the tool refuses the call.
 - name: Rule name
 - builder: Rule builder JSON with conditions
 - devices: Array of device IDs or [-1] for all devices
@@ -423,6 +486,9 @@ Example:
             dict: The JSON response from the API.
         """
         try:
+            error = _edit_id_error(payload, "rule_id", "alert rule")
+            if error:
+                return error
             await ctx.info(f"Editing rule {payload.get('rule_id')}...")
 
             async with LibreNMSClient(config) as client:
@@ -430,7 +496,7 @@ Example:
 
         except Exception as e:
             await ctx.error(f"Error editing rule: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert-rules", "admin"},
@@ -457,11 +523,11 @@ Example:
             await ctx.info(f"Deleting rule {rule_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await client.delete(f"rules/{rule_id}")
+                return await client.delete("rules", rule_id)
 
         except Exception as e:
             await ctx.error(f"Error deleting rule {rule_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     ##########################
     # Alert Templates
@@ -504,12 +570,12 @@ Example:
             await ctx.info("Listing all alert templates...")
 
             async with LibreNMSClient(config) as client:
-                result = await _fetch_alert_templates(client)
-            return paginate_list(result, limit, offset)
+                result = await client.get("alert_templates")
+            return paginate_list(result, limit, offset, key="alert_templates")
 
         except Exception as e:
             await ctx.error(f"Error listing alert templates: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert-templates", "read-only"},
@@ -536,11 +602,15 @@ Example:
             await ctx.info(f"Getting alert template {template_id}...")
 
             async with LibreNMSClient(config) as client:
-                return await _fetch_alert_template(client, template_id)
+                return not_found_if_empty(
+                    await client.get("alert_templates", template_id),
+                    "alert_templates",
+                    f"Alert template {template_id} does not exist",
+                )
 
         except Exception as e:
             await ctx.error(f"Error getting alert template {template_id}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert-templates"},
@@ -557,12 +627,16 @@ Example:
                 description="""Alert template payload fields:
 - name (required): Template name
 - template (required): Template body (Laravel Blade syntax)
-- title (optional): Alert title template
-- title_rec (optional): Recovery title template
-- alert_rules (optional): Array of alert rule IDs to associate with this template
+- title (required): Alert title template
+- title_rec (required): Recovery title template
+- alert_rules (required): Array of alert rule IDs to associate with this template (use [] for none)
+
+LibreNMS renders title, title_rec and template against test data and reads
+alert_rules unconditionally, so all five fields must be present. Do not
+include template_id: LibreNMS would edit that template instead of creating one.
 
 Example:
-{"name": "Custom Alert", "template": "{{ $alert->title }}\\nSeverity: {{ $alert->severity }}", "title": "Alert: {{ $alert->title }}"}"""
+{"name": "Custom Alert", "template": "{{ $alert->title }}\\nSeverity: {{ $alert->severity }}", "title": "Alert: {{ $alert->title }}", "title_rec": "Recovered: {{ $alert->title }}", "alert_rules": []}"""
             ),
         ],
         ctx: Context,
@@ -577,17 +651,20 @@ Example:
             dict: The JSON response from the API.
         """
         try:
+            payload = _normalize_alert_template_payload(payload, editing=False)
+            error = _add_id_error(
+                payload, "template_id", "alert template", "alert_template_edit"
+            )
+            if error:
+                return error
             await ctx.info("Creating new alert template...")
 
             async with LibreNMSClient(config) as client:
-                return await _save_alert_template(
-                    client,
-                    _normalize_alert_template_payload(payload, editing=False),
-                )
+                return await client.post("alert_templates", data=payload)
 
         except Exception as e:
             await ctx.error(f"Error creating alert template: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "alert-templates"},
@@ -601,13 +678,17 @@ Example:
         payload: Annotated[
             dict,
             Field(
-                description="""Alert template edit payload (must include template_id field):
-- template_id (required): Template ID to edit
-- name: Template name
-- template: Template body (Laravel Blade syntax)
-- title: Alert title template
-- title_rec: Recovery title template
-- alert_rules: Array of alert rule IDs to associate with this template"""
+                description="""Alert template edit payload (must include template_id):
+- template_id (required): Integer template ID to edit. Without it LibreNMS would create a
+  new template, so the tool refuses the call.
+- name (required): Template name
+- template (required): Template body (Laravel Blade syntax)
+- title (required): Alert title template
+- title_rec (required): Recovery title template
+- alert_rules (required): Array of alert rule IDs to associate with this template (use [] for none)
+
+LibreNMS replaces the whole template on edit, so resend every field, not just
+the ones being changed."""
             ),
         ],
         ctx: Context,
@@ -616,22 +697,21 @@ Example:
         Edit an existing alert template in LibreNMS.
 
         Args:
-            payload (dict): Alert template payload with id and fields to update.
+            payload (dict): Alert template payload with template_id and all template fields.
 
         Returns:
             dict: The JSON response from the API.
         """
         try:
-            normalized_payload = _normalize_alert_template_payload(
-                payload, editing=True
-            )
-            await ctx.info(
-                f"Editing alert template {normalized_payload.get('template_id')}..."
-            )
+            payload = _normalize_alert_template_payload(payload, editing=True)
+            error = _edit_id_error(payload, "template_id", "alert template")
+            if error:
+                return error
+            await ctx.info(f"Editing alert template {payload.get('template_id')}...")
 
             async with LibreNMSClient(config) as client:
-                return await _save_alert_template(client, normalized_payload)
+                return await client.put("alert_templates", data=payload)
 
         except Exception as e:
             await ctx.error(f"Error editing alert template: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))

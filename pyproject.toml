@@ -4,10 +4,10 @@ build-backend = "hatchling.build"
 
 [project]
 name = "librenms-mcp"
-version = "1.11.0"
+version = "1.15.2"
 description = "MCP server for LibreNMS management"
 readme = "README.md"
-requires-python = ">=3.11,<3.15"
+requires-python = ">=3.12,<3.16"
 license = {file = "LICENSE"}
 authors = [
     {name = "Mateusz Hajder"},
@@ -19,10 +19,10 @@ classifiers = [
     "Intended Audience :: System Administrators",
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3 :: Only",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Topic :: System :: Networking",
     "Topic :: System :: Networking :: Monitoring",
     "Topic :: System :: Systems Administration",
@@ -30,27 +30,27 @@ classifiers = [
 ]
 
 dependencies = [
-    "fastmcp>=3.0.0,<4",
-    "httpx>=0.28.0",
-    "pydantic>=2.0.0",
-    "python-dotenv>=1.0.0",
+    "fastmcp>=4.1.2,<5",
+    "httpx2>=2.12.0",
+    "pydantic>=2.12.0",
+    "python-dotenv>=1.2.2",
 ]
 
 [project.optional-dependencies]
 sentry = [
-    "sentry-sdk>=2.43.0",
+    "sentry-sdk>=3.0.1,<4",
 ]
 
 [dependency-groups]
 dev = [
-    "commitizen>=4.13.7",
-    "prek>=0.3.3",
-    "pytest>=9.0.2",
-    "pytest-asyncio>=1.3.0",
-    "pytest-cov>=7.0.0",
-    "ruff>=0.14.14",
-    "ty>=0.0.17",
-    "typos>=1.48.0",
+    "commitizen>=4.19.0",
+    "prek>=0.5.0",
+    "pytest>=9.0.3",
+    "pytest-asyncio>=1.4.1",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.0",
+    "ty>1.0.0",
+    "typos>=1.52.0",
 ]
 
 [project.scripts]
@@ -71,8 +71,8 @@ LibreNMS_Documentation = "https://docs.librenms.org/API/"
 line-length = 88
 indent-width = 4
 
-# Assume Python 3.11+.
-target-version = "py311"
+# Assume Python 3.12+.
+target-version = "py312"
 
 [tool.ruff.lint]
 # Enable Pyflakes (`F`) and a subset of the pycodestyle (`E`) codes by default.
@@ -136,8 +136,23 @@ docstring-code-line-length = "dynamic"
 known-first-party = ["librenms_mcp"]
 force-single-line = true
 
+[tool.coverage.report]
+# Entry-point guards only call main(), which the tests run directly.
+exclude_also = ['if __name__ == "__main__":']
+
+[tool.ty.environment]
+python-platform = "all"
+
 [tool.typos.default.extend-identifiers]
 TrUe = "TrUe"
+
+[tool.typos.default.extend-words]
+certifi = "certifi"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
 
 [tool.commitizen]
 name = "cz_conventional_commits"

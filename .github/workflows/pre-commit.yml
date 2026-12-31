@@ -16,12 +16,36 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install the latest version of uv and set the python version
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          python-version: "3.13"
+          python-version: "3.15"
 
       - name: Run prek
-        uses: j178/prek-action@v2
+        uses: j178/prek-action@ffc18817213fd6a7359ef0c4a8f3bcbc1590bee2 # v3.1.2
+
+  image-test:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: docker build -t librenms-mcp:test .
+      - name: Smoke test authenticated HTTP with tool search
+        run: |
+          set -eu
+          docker run -d --name lnms-test --network none \
+            -e LIBRENMS_URL=https://librenms.invalid \
+            -e LIBRENMS_TOKEN=ci-placeholder-not-a-credential \
+            -e MCP_HTTP_BEARER_TOKEN=ci-only-00000000000000000000000000000000 \
+            -e MCP_TRANSPORT=http -e MCP_HTTP_HOST=0.0.0.0 -e MCP_HTTP_PORT=8000 \
+            -e TOOL_SEARCH_ENABLED=true -e TOOL_SEARCH_STRATEGY=bm25 \
+            librenms-mcp:test
+          trap 'docker rm -f lnms-test' EXIT
+          for i in $(seq 1 25); do
+            if docker exec lnms-test python -m librenms_mcp.healthcheck; then exit 0; fi
+            sleep 1
+          done
+          docker logs lnms-test
+          exit 1

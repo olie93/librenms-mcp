@@ -3,12 +3,14 @@ LibreNMS MCP Server Oxidized Tools
 """
 
 from typing import Annotated
-from urllib.parse import quote
 
 from fastmcp.server.context import Context
 from pydantic import Field
 
 from librenms_mcp.librenms_client import LibreNMSClient
+from librenms_mcp.tools.device_check import lookup_device
+from librenms_mcp.utils import error_body
+from librenms_mcp.utils import optional_segment
 from librenms_mcp.utils import paginate_list
 
 
@@ -30,7 +32,10 @@ def register_oxidized_tools(mcp, config):
         ctx: Context,
         hostname: Annotated[
             str | None,
-            Field(default=None, description="Filter by device hostname. Optional."),
+            Field(
+                default=None,
+                description="Filter by device hostname or ID. Optional. An unknown device returns an error.",
+            ),
         ] = None,
         limit: Annotated[
             int,
@@ -53,7 +58,7 @@ def register_oxidized_tools(mcp, config):
         List devices tracked by Oxidized for config backup.
 
         Args:
-            hostname (str, optional): Filter by device hostname.
+            hostname (str, optional): Filter by device hostname or ID.
             limit (int): Maximum number of results to return.
             offset (int): Number of results to skip.
 
@@ -63,18 +68,29 @@ def register_oxidized_tools(mcp, config):
         try:
             await ctx.info("Listing Oxidized devices...")
 
+            host = optional_segment(hostname)
             async with LibreNMSClient(config) as client:
-                path = (
-                    f"oxidized/{quote(hostname, safe='')}" if hostname else "oxidized"
-                )
-                result = await client.get(path)
+                result = await client.get("oxidized", *host)
+                if host and result == []:
+                    # Oxidized filters on the hostname column, so an unknown
+                    # name or a device ID gives an empty list, which reads as
+                    # "not backed up". Only then confirm the device, and ask
+                    # again by its hostname (an ID is translated this way).
+                    device, error = await lookup_device(client, host[0])
+                    if error is not None:
+                        return error
+                    # device is set whenever error is None; "or {}" only
+                    # tells the type checker so.
+                    stored = str((device or {}).get("hostname") or host[0])
+                    if stored != host[0]:
+                        result = await client.get("oxidized", stored)
                 if isinstance(result, list):
                     result = {"devices": result}
                 return paginate_list(result, limit, offset, key="devices")
 
         except Exception as e:
             await ctx.error(f"Error listing Oxidized devices: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "oxidized", "read-only"},
@@ -101,14 +117,14 @@ def register_oxidized_tools(mcp, config):
             await ctx.info(f"Getting Oxidized config for {hostname}...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get(f"oxidized/config/{quote(hostname, safe='')}")
+                result = await client.get("oxidized", "config", hostname)
                 if isinstance(result, list):
                     return {"configs": result}
                 return result
 
         except Exception as e:
             await ctx.error(f"Error getting Oxidized config for {hostname}: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
 
     @mcp.tool(
         tags={"librenms", "oxidized", "read-only"},
@@ -122,7 +138,7 @@ def register_oxidized_tools(mcp, config):
         search: Annotated[
             str,
             Field(
-                description="Search string to look for in all stored device configs (e.g. an IP address, interface name, ACL name, or any config keyword)"
+                description="Search string to look for in all stored device configs (e.g. an IP address, interface name, ACL name, or any config keyword). Must not contain '/': LibreNMS cannot route it, so search for a part without it (e.g. '10.0.0.0' instead of '10.0.0.0/24')."
             ),
         ],
         ctx: Context,
@@ -154,17 +170,28 @@ def register_oxidized_tools(mcp, config):
         Returns:
             dict: The JSON response from the API with matching devices and config snippets.
         """
+        if "/" in search:
+            # The route is oxidized/config/search/{searchstring} with no
+            # catch-all constraint, and LibreNMS decodes %2F, so a slash splits
+            # the term into extra path segments and the request misses the
+            # route. Say so instead of returning a confusing 404.
+            parts = [part.strip() for part in search.split("/") if part.strip()]
+            hint = f", e.g. {parts[0]!r}" if parts else ""
+            return error_body(
+                "LibreNMS cannot search Oxidized configs for a term containing "
+                f"'/' ({search!r}); search for a part without it{hint}."
+            )
+
         try:
             await ctx.info(f"Searching Oxidized configs for '{search}'...")
 
             async with LibreNMSClient(config) as client:
-                result = await client.get(
-                    f"oxidized/config/search/{quote(search, safe='')}"
-                )
+                result = await client.get("oxidized", "config", "search", search)
+                # LibreNMS returns the matches under "nodes".
                 if isinstance(result, list):
-                    result = {"results": result}
-                return paginate_list(result, limit, offset, key="results")
+                    result = {"nodes": result}
+                return paginate_list(result, limit, offset, key="nodes")
 
         except Exception as e:
             await ctx.error(f"Error searching Oxidized configs: {e!s}")
-            return {"error": str(e)}
+            return error_body(str(e))
